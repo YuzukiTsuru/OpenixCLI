@@ -4,6 +4,9 @@
 
 use crate::config::boot_header::{UBootHeader, WORK_MODE_USB_PRODUCT};
 use crate::flash::protocol::FelOps;
+use crate::flash::timeout::{
+    transfer_timeout_for_len, FEL_EXEC_TIMEOUT, MIN_UBOOT_TRANSFER_TIMEOUT,
+};
 use crate::utils::{FlashError, FlashResult, Logger};
 
 /// Reserved U-Boot memory slot size (2 MB).
@@ -86,28 +89,33 @@ impl<'a> UbootDownload<'a> {
             run_addr
         ));
 
-        let timeout_secs = std::cmp::max(10, uboot_data.len() / (64 * 1024));
+        let uboot_timeout =
+            transfer_timeout_for_len(uboot_buffer.len(), MIN_UBOOT_TRANSFER_TIMEOUT);
         self.logger.debug(&format!(
             "Setting timeout to {}s for {} bytes",
-            timeout_secs,
+            uboot_timeout.as_secs(),
             uboot_data.len()
         ));
 
-        self.write_dtb(ctx, run_addr, dtb_data)?;
-        self.write_sysconfig(ctx, run_addr, sysconfig_data)?;
-        self.write_board_config(ctx, run_addr, board_config_data)?;
+        self.write_dtb(ctx, run_addr, dtb_data).await?;
+        self.write_sysconfig(ctx, run_addr, sysconfig_data).await?;
+        self.write_board_config(ctx, run_addr, board_config_data)
+            .await?;
 
         self.logger.info(&format!(
             "Downloading U-Boot ({} bytes)...",
             uboot_data.len()
         ));
-        ctx.fel_write(run_addr, &uboot_buffer)
-            .map_err(|e| FlashError::UsbTransferError(e.to_string()))?;
+        ctx.fel_write_with_timeout(run_addr, &uboot_buffer, uboot_timeout)
+            .await?;
 
-        self.logger
-            .debug(&format!("Executing U-Boot at 0x{:x}", run_addr));
-        ctx.fel_exec(run_addr)
-            .map_err(|e| FlashError::UsbTransferError(e.to_string()))?;
+        self.logger.debug(&format!(
+            "Executing U-Boot at 0x{:x} (timeout: {}s)",
+            run_addr,
+            FEL_EXEC_TIMEOUT.as_secs()
+        ));
+        ctx.fel_exec_with_timeout(run_addr, FEL_EXEC_TIMEOUT)
+            .await?;
 
         // FEL only acknowledges the jump command; readiness is confirmed by the later FES reconnect.
         self.logger.info("U-Boot execution requested");
@@ -117,7 +125,7 @@ impl<'a> UbootDownload<'a> {
     /// Write DTB (Device Tree Blob) to device memory
     ///
     /// DTB is placed in the memory slot after the reserved U-Boot area.
-    fn write_dtb<C: FelOps>(
+    async fn write_dtb<C: FelOps>(
         &self,
         ctx: &C,
         run_addr: u32,
@@ -125,8 +133,9 @@ impl<'a> UbootDownload<'a> {
     ) -> FlashResult<()> {
         if let Some(dtb) = dtb_data {
             let dtb_sysconfig_base = Self::checked_address(run_addr, UBOOT_SLOT_LEN)?;
-            ctx.fel_write(dtb_sysconfig_base, dtb)
-                .map_err(|e| FlashError::UsbTransferError(e.to_string()))?;
+            let timeout = transfer_timeout_for_len(dtb.len(), MIN_UBOOT_TRANSFER_TIMEOUT);
+            ctx.fel_write_with_timeout(dtb_sysconfig_base, dtb, timeout)
+                .await?;
             self.logger.debug(&format!(
                 "DTB written to 0x{:x} ({} bytes)",
                 dtb_sysconfig_base,
@@ -139,15 +148,16 @@ impl<'a> UbootDownload<'a> {
     /// Write system configuration to device memory
     ///
     /// SysConfig is placed in the memory slot after the reserved U-Boot and DTB areas.
-    fn write_sysconfig<C: FelOps>(
+    async fn write_sysconfig<C: FelOps>(
         &self,
         ctx: &C,
         run_addr: u32,
         sysconfig_data: &[u8],
     ) -> FlashResult<()> {
         let sys_config_bin_base = Self::checked_address(run_addr, UBOOT_SLOT_LEN + DTB_MAX_LEN)?;
-        ctx.fel_write(sys_config_bin_base, sysconfig_data)
-            .map_err(|e| FlashError::UsbTransferError(e.to_string()))?;
+        let timeout = transfer_timeout_for_len(sysconfig_data.len(), MIN_UBOOT_TRANSFER_TIMEOUT);
+        ctx.fel_write_with_timeout(sys_config_bin_base, sysconfig_data, timeout)
+            .await?;
         self.logger.debug(&format!(
             "SysConfig written to 0x{:x} ({} bytes)",
             sys_config_bin_base,
@@ -160,7 +170,7 @@ impl<'a> UbootDownload<'a> {
     ///
     /// BoardConfig is placed in the memory slot after the reserved U-Boot, DTB,
     /// and sys_config areas.
-    fn write_board_config<C: FelOps>(
+    async fn write_board_config<C: FelOps>(
         &self,
         ctx: &C,
         run_addr: u32,
@@ -171,8 +181,9 @@ impl<'a> UbootDownload<'a> {
                 run_addr,
                 UBOOT_SLOT_LEN + DTB_MAX_LEN + SYS_CONFIG_BIN00_MAX_LEN,
             )?;
-            ctx.fel_write(board_config_bin_base, board_config)
-                .map_err(|e| FlashError::UsbTransferError(e.to_string()))?;
+            let timeout = transfer_timeout_for_len(board_config.len(), MIN_UBOOT_TRANSFER_TIMEOUT);
+            ctx.fel_write_with_timeout(board_config_bin_base, board_config, timeout)
+                .await?;
             self.logger.debug(&format!(
                 "BoardConfig written to 0x{:x} ({} bytes)",
                 board_config_bin_base,
@@ -244,6 +255,11 @@ mod tests {
         let mode = uploaded.uboot_data.work_mode;
         assert_eq!(mode, WORK_MODE_USB_PRODUCT as i32);
         assert_eq!(&*ctx.fel_execs.borrow(), &[run_addr]);
+        assert_eq!(
+            &*ctx.fel_write_timeouts.borrow(),
+            &[MIN_UBOOT_TRANSFER_TIMEOUT; 4]
+        );
+        assert_eq!(&*ctx.fel_exec_timeouts.borrow(), &[FEL_EXEC_TIMEOUT]);
         assert!(events.lock().unwrap().iter().any(|event| matches!(
             event,
             FlashEvent::Log { message, .. } if message == "U-Boot execution requested"
@@ -278,6 +294,10 @@ mod tests {
             .execute(&ctx, &oversized_uboot, None, &[], None)
             .await
             .is_ok());
+        assert_eq!(
+            *ctx.fel_write_timeouts.borrow().last().unwrap(),
+            transfer_timeout_for_len(oversized_uboot.len(), MIN_UBOOT_TRANSFER_TIMEOUT)
+        );
         assert!(matches!(
             handler
                 .execute(
@@ -316,39 +336,41 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn component_writers_detect_address_overflow_and_transport_errors() {
+    #[tokio::test]
+    async fn component_writers_detect_address_overflow_and_transport_errors() {
         let logger = Logger::for_events(false, crate::flash::FlashEventSink::none());
         let handler = UbootDownload::new(&logger);
         let ctx = MockProtocol::default();
         assert!(matches!(
-            handler.write_dtb(&ctx, u32::MAX, Some(b"dtb")),
+            handler.write_dtb(&ctx, u32::MAX, Some(b"dtb")).await,
             Err(FlashError::InvalidFirmwareFormat(_))
         ));
         assert!(matches!(
-            handler.write_sysconfig(&ctx, u32::MAX, b"sys"),
+            handler.write_sysconfig(&ctx, u32::MAX, b"sys").await,
             Err(FlashError::InvalidFirmwareFormat(_))
         ));
         assert!(matches!(
-            handler.write_board_config(&ctx, u32::MAX, Some(b"board")),
+            handler
+                .write_board_config(&ctx, u32::MAX, Some(b"board"))
+                .await,
             Err(FlashError::InvalidFirmwareFormat(_))
         ));
 
         *ctx.fail_fel_write.borrow_mut() = Some("write".to_string());
         assert!(matches!(
-            handler.write_dtb(&ctx, 0, Some(b"dtb")),
+            handler.write_dtb(&ctx, 0, Some(b"dtb")).await,
             Err(FlashError::UsbTransferError(_))
         ));
 
         *ctx.fail_fel_write.borrow_mut() = Some("sysconfig write".to_string());
         assert!(matches!(
-            handler.write_sysconfig(&ctx, 0, b"sys"),
+            handler.write_sysconfig(&ctx, 0, b"sys").await,
             Err(FlashError::UsbTransferError(_))
         ));
 
         *ctx.fail_fel_write.borrow_mut() = Some("board config write".to_string());
         assert!(matches!(
-            handler.write_board_config(&ctx, 0, Some(b"board")),
+            handler.write_board_config(&ctx, 0, Some(b"board")).await,
             Err(FlashError::UsbTransferError(_))
         ));
     }

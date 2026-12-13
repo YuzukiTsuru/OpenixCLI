@@ -5,12 +5,14 @@
 use crate::config::boot_header::Boot0Header;
 use crate::config::sys_config::DramParamInfo;
 use crate::flash::protocol::FelOps;
+use crate::flash::timeout::{transfer_timeout_for_len, FEL_EXEC_TIMEOUT, MIN_TRANSFER_TIMEOUT};
 use crate::utils::{FlashError, FlashResult, Logger};
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// Interval between DRAM initialization checks
-const DRAM_INIT_CHECK_INTERVAL: Duration = Duration::from_millis(1000);
-/// Maximum time to wait for DRAM initialization
+const DRAM_INIT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Maximum wall-clock time to wait for DRAM initialization
 const DRAM_INIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn dram_init_check_interval() -> Duration {
@@ -19,6 +21,21 @@ fn dram_init_check_interval() -> Duration {
     } else {
         DRAM_INIT_CHECK_INTERVAL
     }
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    if timeout >= Duration::from_secs(1) {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn dram_init_timeout_error(timeout: Duration) -> FlashError {
+    FlashError::Timeout(format!(
+        "Timed out while waiting for DRAM initialization ({})",
+        format_timeout(timeout)
+    ))
 }
 
 /// DRAM initialization handler
@@ -53,54 +70,85 @@ impl<'a> DramInit<'a> {
 
         let dram_param = DramParamInfo::create_empty();
         let dram_buffer = dram_param.serialize();
+        let clear_timeout = transfer_timeout_for_len(dram_buffer.len(), MIN_TRANSFER_TIMEOUT);
 
-        self.logger
-            .debug(&format!("Clearing DRAM param area at 0x{:x}", ret_addr));
-        ctx.fel_write(ret_addr, &dram_buffer)
-            .map_err(|e| FlashError::UsbTransferError(e.to_string()))?;
+        self.logger.debug(&format!(
+            "Clearing DRAM param area at 0x{:x} (timeout: {}s)",
+            ret_addr,
+            clear_timeout.as_secs()
+        ));
+        ctx.fel_write_with_timeout(ret_addr, &dram_buffer, clear_timeout)
+            .await?;
 
-        let timeout_secs = std::cmp::max(3, fes_data.len() / (64 * 1024));
+        let fes_timeout = transfer_timeout_for_len(fes_data.len(), MIN_TRANSFER_TIMEOUT);
         self.logger.debug(&format!(
             "Downloading {} bytes FES to device (timeout: {}s)...",
             fes_data.len(),
-            timeout_secs
+            fes_timeout.as_secs()
         ));
 
-        ctx.fel_write(run_addr, fes_data)
-            .map_err(|e| FlashError::UsbTransferError(e.to_string()))?;
+        ctx.fel_write_with_timeout(run_addr, fes_data, fes_timeout)
+            .await?;
 
-        self.logger
-            .debug(&format!("Executing FES at 0x{:x}", run_addr));
-        ctx.fel_exec(run_addr)
-            .map_err(|e| FlashError::UsbTransferError(e.to_string()))?;
+        self.logger.debug(&format!(
+            "Executing FES at 0x{:x} (timeout: {}s)",
+            run_addr,
+            FEL_EXEC_TIMEOUT.as_secs()
+        ));
+        ctx.fel_exec_with_timeout(run_addr, FEL_EXEC_TIMEOUT)
+            .await?;
 
-        let max_attempts =
-            (DRAM_INIT_TIMEOUT.as_millis() / DRAM_INIT_CHECK_INTERVAL.as_millis()).max(1) as usize;
-        self.wait_for_dram_init(ctx, ret_addr, dram_init_check_interval(), max_attempts)
+        self.wait_for_dram_init(ctx, ret_addr, dram_init_check_interval(), DRAM_INIT_TIMEOUT)
             .await?;
 
         self.logger.info("DRAM initialized successfully");
         Ok(())
     }
 
-    /// Wait for DRAM initialization to complete
+    /// Wait for DRAM initialization to complete within a wall-clock deadline.
+    ///
+    /// Each FEL memory read is bounded by the remaining time before `deadline`
+    /// so a hung DDR init payload cannot stall USB communication indefinitely.
     async fn wait_for_dram_init<C: FelOps>(
         &self,
         ctx: &mut C,
         ret_addr: u32,
         interval: Duration,
-        max_attempts: usize,
+        timeout: Duration,
     ) -> FlashResult<()> {
-        self.logger.info("Waiting for DRAM initialization...");
-        let start = std::time::Instant::now();
-        for attempt in 1..=max_attempts {
-            if !interval.is_zero() {
-                tokio::time::sleep(interval).await;
+        self.logger.info(&format!(
+            "Waiting up to {} for DRAM initialization...",
+            format_timeout(timeout)
+        ));
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let mut attempt = 0usize;
+
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(dram_init_timeout_error(timeout));
+            };
+            if remaining.is_zero() {
+                return Err(dram_init_timeout_error(timeout));
             }
 
-            let mut dram_result = vec![0u8; std::mem::size_of::<DramParamInfo>()];
-            match ctx.fel_read(ret_addr, &mut dram_result) {
-                Ok(_) => {
+            if !interval.is_zero() {
+                tokio::time::sleep(interval.min(remaining)).await;
+            }
+
+            let Some(read_timeout) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(dram_init_timeout_error(timeout));
+            };
+            if read_timeout.is_zero() {
+                return Err(dram_init_timeout_error(timeout));
+            }
+
+            attempt += 1;
+            match ctx
+                .fel_read_with_timeout(ret_addr, std::mem::size_of::<DramParamInfo>(), read_timeout)
+                .await
+            {
+                Ok(dram_result) => {
                     let dram_info = DramParamInfo::parse(&dram_result)
                         .map_err(|e| FlashError::InvalidFirmwareFormat(e.to_string()))?;
 
@@ -125,17 +173,16 @@ impl<'a> DramInit<'a> {
                         }
                     }
                 }
+                Err(FlashError::Timeout(msg)) => {
+                    self.logger
+                        .debug(&format!("DRAM init check #{} timed out: {}", attempt, msg));
+                }
                 Err(e) => {
                     self.logger
                         .debug(&format!("DRAM init check #{} failed: {}", attempt, e));
                 }
             }
         }
-
-        Err(FlashError::Timeout(format!(
-            "DRAM initialization not completed after {} attempts",
-            max_attempts
-        )))
     }
 }
 
@@ -176,6 +223,13 @@ mod tests {
         assert_eq!(writes[0].addr, 0x2000);
         assert_eq!(writes[1].addr, 0x1000);
         assert_eq!(&*ctx.fel_execs.borrow(), &[0x1000]);
+        assert_eq!(
+            &*ctx.fel_write_timeouts.borrow(),
+            &[MIN_TRANSFER_TIMEOUT, MIN_TRANSFER_TIMEOUT]
+        );
+        assert_eq!(&*ctx.fel_exec_timeouts.borrow(), &[FEL_EXEC_TIMEOUT]);
+        assert_eq!(ctx.fel_read_timeouts.borrow().len(), 1);
+        assert!(ctx.fel_read_timeouts.borrow()[0] <= DRAM_INIT_TIMEOUT);
     }
 
     #[tokio::test]
@@ -212,7 +266,7 @@ mod tests {
             .borrow_mut()
             .extend([Err("temporary".to_string()), Ok(dram_response(2))]);
         handler
-            .wait_for_dram_init(&mut ctx, 0, Duration::ZERO, 2)
+            .wait_for_dram_init(&mut ctx, 0, Duration::ZERO, Duration::from_secs(1))
             .await
             .unwrap();
 
@@ -223,7 +277,7 @@ mod tests {
             .push_back(Ok(dram_response(1)));
         assert!(matches!(
             handler
-                .wait_for_dram_init(&mut failed, 0, Duration::ZERO, 1)
+                .wait_for_dram_init(&mut failed, 0, Duration::ZERO, Duration::from_secs(1))
                 .await,
             Err(FlashError::DramInitFailed)
         ));
@@ -231,9 +285,79 @@ mod tests {
         let mut timeout = MockProtocol::default();
         assert!(matches!(
             handler
-                .wait_for_dram_init(&mut timeout, 0, Duration::ZERO, 2)
+                .wait_for_dram_init(
+                    &mut timeout,
+                    0,
+                    Duration::from_millis(5),
+                    Duration::from_millis(25)
+                )
                 .await,
             Err(FlashError::Timeout(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn wait_times_out_promptly_when_usb_read_hangs() {
+        let logger = Logger::for_events(false, crate::flash::FlashEventSink::none());
+        let handler = DramInit::new(&logger);
+
+        let mut hung = MockProtocol::default();
+        hung.fel_read_delay.set(Some(Duration::from_secs(5)));
+
+        let started = std::time::Instant::now();
+        let err = handler
+            .wait_for_dram_init(
+                &mut hung,
+                0x2000,
+                Duration::from_millis(5),
+                Duration::from_millis(40),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, FlashError::Timeout(msg) if msg.contains("DRAM initialization")));
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "hung USB read should be interrupted at deadline, elapsed={:?}",
+            started.elapsed()
+        );
+        let timeouts = hung.fel_read_timeouts.borrow();
+        assert_eq!(timeouts.len(), 1);
+        assert!(timeouts[0] <= Duration::from_millis(40));
+    }
+
+    #[tokio::test]
+    async fn wait_shrinks_read_timeout_to_remaining_deadline_after_retries() {
+        let logger = Logger::for_events(false, crate::flash::FlashEventSink::none());
+        let handler = DramInit::new(&logger);
+
+        let mut ctx = MockProtocol::default();
+        ctx.fel_reads.borrow_mut().extend([
+            Err("busy".to_string()),
+            Ok(dram_response(0)),
+            Ok(dram_response(2)),
+        ]);
+
+        handler
+            .wait_for_dram_init(
+                &mut ctx,
+                0x2000,
+                Duration::from_millis(10),
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+
+        let timeouts = ctx.fel_read_timeouts.borrow();
+        assert_eq!(timeouts.len(), 3);
+        assert!(timeouts[0] <= Duration::from_millis(200));
+        assert!(timeouts[1] < timeouts[0]);
+        assert!(timeouts[2] < timeouts[1]);
+    }
+
+    #[test]
+    fn timeout_formatting_handles_subsecond_and_second_durations() {
+        assert_eq!(format_timeout(Duration::from_millis(40)), "40ms");
+        assert_eq!(format_timeout(Duration::from_secs(60)), "60s");
     }
 }

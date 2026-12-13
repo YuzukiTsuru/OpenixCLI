@@ -1,4 +1,10 @@
+use crate::utils::{FlashError, FlashResult};
 use libefex::{FesDataType, FesToolMode};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifyResponse {
@@ -17,6 +23,41 @@ pub trait FelOps {
     fn fel_exec(&self, addr: u32) -> Result<(), String>;
     fn fel_read(&self, addr: u32, buf: &mut [u8]) -> Result<(), String>;
     fn fel_write(&self, addr: u32, buf: &[u8]) -> Result<(), String>;
+
+    fn fel_exec_with_timeout(
+        &self,
+        addr: u32,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, FlashResult<()>> {
+        let result = self.fel_exec(addr).map_err(FlashError::UsbTransferError);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn fel_read_with_timeout(
+        &self,
+        addr: u32,
+        len: usize,
+        _timeout: Duration,
+    ) -> BoxFuture<'_, FlashResult<Vec<u8>>> {
+        let mut buf = vec![0u8; len];
+        let result = self
+            .fel_read(addr, &mut buf)
+            .map(|()| buf)
+            .map_err(FlashError::UsbTransferError);
+        Box::pin(std::future::ready(result))
+    }
+
+    fn fel_write_with_timeout<'a>(
+        &'a self,
+        addr: u32,
+        buf: &'a [u8],
+        _timeout: Duration,
+    ) -> BoxFuture<'a, FlashResult<()>> {
+        let result = self
+            .fel_write(addr, buf)
+            .map_err(FlashError::UsbTransferError);
+        Box::pin(std::future::ready(result))
+    }
 }
 
 pub trait FesOps {
@@ -132,6 +173,12 @@ pub(crate) mod tests {
         pub(crate) fel_writes: RefCell<Vec<FelWrite>>,
         pub(crate) fel_execs: RefCell<Vec<u32>>,
         pub(crate) fel_reads: RefCell<VecDeque<Result<Vec<u8>, String>>>,
+        pub(crate) fel_write_timeouts: RefCell<Vec<Duration>>,
+        pub(crate) fel_exec_timeouts: RefCell<Vec<Duration>>,
+        pub(crate) fel_read_timeouts: RefCell<Vec<Duration>>,
+        pub(crate) fel_write_delay: Cell<Option<Duration>>,
+        pub(crate) fel_exec_delay: Cell<Option<Duration>>,
+        pub(crate) fel_read_delay: Cell<Option<Duration>>,
         pub(crate) downloads: RefCell<Vec<FesDownload>>,
         pub(crate) verify_status_calls: RefCell<Vec<u32>>,
         pub(crate) verify_statuses: RefCell<VecDeque<Result<VerifyResponse, String>>>,
@@ -157,6 +204,12 @@ pub(crate) mod tests {
                 fel_writes: RefCell::new(Vec::new()),
                 fel_execs: RefCell::new(Vec::new()),
                 fel_reads: RefCell::new(VecDeque::new()),
+                fel_write_timeouts: RefCell::new(Vec::new()),
+                fel_exec_timeouts: RefCell::new(Vec::new()),
+                fel_read_timeouts: RefCell::new(Vec::new()),
+                fel_write_delay: Cell::new(None),
+                fel_exec_delay: Cell::new(None),
+                fel_read_delay: Cell::new(None),
                 downloads: RefCell::new(Vec::new()),
                 verify_status_calls: RefCell::new(Vec::new()),
                 verify_statuses: RefCell::new(VecDeque::new()),
@@ -221,6 +274,63 @@ pub(crate) mod tests {
                 data: buf.to_vec(),
             });
             Ok(())
+        }
+
+        fn fel_exec_with_timeout(
+            &self,
+            addr: u32,
+            timeout: Duration,
+        ) -> BoxFuture<'_, FlashResult<()>> {
+            self.fel_exec_timeouts.borrow_mut().push(timeout);
+            let delay = self.fel_exec_delay.get();
+            Box::pin(async move {
+                if let Some(delay) = delay {
+                    tokio::time::timeout(timeout, tokio::time::sleep(delay))
+                        .await
+                        .map_err(|_| FlashError::Timeout("Execute jump timeout".to_string()))?;
+                }
+                self.fel_exec(addr).map_err(FlashError::UsbTransferError)
+            })
+        }
+
+        fn fel_read_with_timeout(
+            &self,
+            addr: u32,
+            len: usize,
+            timeout: Duration,
+        ) -> BoxFuture<'_, FlashResult<Vec<u8>>> {
+            self.fel_read_timeouts.borrow_mut().push(timeout);
+            let delay = self.fel_read_delay.get();
+            Box::pin(async move {
+                if let Some(delay) = delay {
+                    tokio::time::timeout(timeout, tokio::time::sleep(delay))
+                        .await
+                        .map_err(|_| FlashError::Timeout("Read memory timeout".to_string()))?;
+                }
+                let mut buf = vec![0u8; len];
+                self.fel_read(addr, &mut buf)
+                    .map(|()| buf)
+                    .map_err(FlashError::UsbTransferError)
+            })
+        }
+
+        fn fel_write_with_timeout<'a>(
+            &'a self,
+            addr: u32,
+            buf: &'a [u8],
+            timeout: Duration,
+        ) -> BoxFuture<'a, FlashResult<()>> {
+            self.fel_write_timeouts.borrow_mut().push(timeout);
+            let delay = self.fel_write_delay.get();
+            Box::pin(async move {
+                if let Some(delay) = delay {
+                    tokio::time::timeout(timeout, tokio::time::sleep(delay))
+                        .await
+                        .map_err(|_| FlashError::Timeout("Write memory timeout".to_string()))?;
+                }
+                self.fel_write(addr, buf)
+                    .map_err(FlashError::UsbTransferError)
+            })
         }
     }
 
@@ -319,6 +429,32 @@ pub(crate) mod tests {
 
         fn fel_write(&self, addr: u32, buf: &[u8]) -> Result<(), String> {
             (**self).fel_write(addr, buf)
+        }
+
+        fn fel_exec_with_timeout(
+            &self,
+            addr: u32,
+            timeout: Duration,
+        ) -> BoxFuture<'_, FlashResult<()>> {
+            (**self).fel_exec_with_timeout(addr, timeout)
+        }
+
+        fn fel_read_with_timeout(
+            &self,
+            addr: u32,
+            len: usize,
+            timeout: Duration,
+        ) -> BoxFuture<'_, FlashResult<Vec<u8>>> {
+            (**self).fel_read_with_timeout(addr, len, timeout)
+        }
+
+        fn fel_write_with_timeout<'a>(
+            &'a self,
+            addr: u32,
+            buf: &'a [u8],
+            timeout: Duration,
+        ) -> BoxFuture<'a, FlashResult<()>> {
+            (**self).fel_write_with_timeout(addr, buf, timeout)
         }
     }
 

@@ -10,6 +10,7 @@ pub mod fel_handler;
 pub mod fes_handler;
 pub mod protocol;
 pub mod request;
+pub(crate) mod timeout;
 
 pub use events::{FlashEvent, FlashEventSink, FlashLogLevel};
 pub use fel_handler::FelHandler;
@@ -19,9 +20,10 @@ pub use request::{
 };
 
 use crate::firmware::OpenixPacker;
-use crate::flash::protocol::{FelOps, FesOps};
+use crate::flash::protocol::{BoxFuture, FelOps, FesOps, VerifyResponse};
 use crate::process::{FlashStages, StageType};
 use crate::utils::{FlashError, FlashResult, Logger};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
@@ -39,12 +41,185 @@ pub trait DeviceBackend {
     fn device_mode(&self, context: &Self::Context) -> libefex::DeviceMode;
 }
 
+fn open_fresh_efex_context(
+    location: DeviceLocation,
+    device_path: Option<&str>,
+) -> Result<libefex::Context, String> {
+    let mut context = libefex::Context::new();
+    if let Some(path) = device_path {
+        context
+            .set_device_path(path)
+            .map_err(|error| error.to_string())?;
+    } else {
+        context
+            .scan_usb_device_at(location.bus, location.port)
+            .map_err(|error| error.to_string())?;
+    }
+    context.usb_init().map_err(|error| error.to_string())?;
+    context.efex_init().map_err(|error| error.to_string())?;
+    Ok(context)
+}
+
+#[doc(hidden)]
+pub struct EfexDevice {
+    location: DeviceLocation,
+    device_path: Option<String>,
+    mode: libefex::DeviceMode,
+    fes_context: Option<libefex::Context>,
+}
+
+impl EfexDevice {
+    fn with_fresh_context<T, F>(&self, op: F) -> Result<T, String>
+    where
+        F: FnOnce(&libefex::Context) -> Result<T, String>,
+    {
+        let context = open_fresh_efex_context(self.location, self.device_path.as_deref())?;
+        op(&context)
+    }
+
+    fn with_fes_context<T, F>(&self, op: F) -> Result<T, String>
+    where
+        F: FnOnce(&libefex::Context) -> Result<T, String>,
+    {
+        if let Some(context) = self.fes_context.as_ref() {
+            op(context)
+        } else {
+            self.with_fresh_context(op)
+        }
+    }
+}
+
+impl FelOps for EfexDevice {
+    fn fel_exec(&self, addr: u32) -> Result<(), String> {
+        self.with_fresh_context(|ctx| FelOps::fel_exec(ctx, addr))
+    }
+
+    fn fel_read(&self, addr: u32, buf: &mut [u8]) -> Result<(), String> {
+        self.with_fresh_context(|ctx| FelOps::fel_read(ctx, addr, buf))
+    }
+
+    fn fel_write(&self, addr: u32, buf: &[u8]) -> Result<(), String> {
+        self.with_fresh_context(|ctx| FelOps::fel_write(ctx, addr, buf))
+    }
+
+    fn fel_exec_with_timeout(
+        &self,
+        addr: u32,
+        timeout: Duration,
+    ) -> BoxFuture<'_, FlashResult<()>> {
+        let location = self.location;
+        let device_path = self.device_path.clone();
+        Box::pin(async move {
+            timeout::run_blocking_with_timeout(timeout, "Execute jump timeout", move || {
+                let context = open_fresh_efex_context(location, device_path.as_deref())?;
+                FelOps::fel_exec(&context, addr)
+            })
+            .await
+        })
+    }
+
+    fn fel_read_with_timeout(
+        &self,
+        addr: u32,
+        len: usize,
+        timeout: Duration,
+    ) -> BoxFuture<'_, FlashResult<Vec<u8>>> {
+        let location = self.location;
+        let device_path = self.device_path.clone();
+        Box::pin(async move {
+            timeout::run_blocking_with_timeout(timeout, "Read memory timeout", move || {
+                let context = open_fresh_efex_context(location, device_path.as_deref())?;
+                let mut buf = vec![0u8; len];
+                FelOps::fel_read(&context, addr, &mut buf)?;
+                Ok(buf)
+            })
+            .await
+        })
+    }
+
+    fn fel_write_with_timeout<'a>(
+        &'a self,
+        addr: u32,
+        buf: &'a [u8],
+        timeout: Duration,
+    ) -> BoxFuture<'a, FlashResult<()>> {
+        let location = self.location;
+        let device_path = self.device_path.clone();
+        let data = buf.to_vec();
+        Box::pin(async move {
+            timeout::run_blocking_with_timeout(timeout, "Write memory timeout", move || {
+                let context = open_fresh_efex_context(location, device_path.as_deref())?;
+                FelOps::fel_write(&context, addr, &data)
+            })
+            .await
+        })
+    }
+}
+
+impl FesOps for EfexDevice {
+    fn fes_query_storage(&self) -> Result<u32, String> {
+        self.with_fes_context(FesOps::fes_query_storage)
+    }
+
+    fn fes_query_secure(&self) -> Result<u32, String> {
+        self.with_fes_context(FesOps::fes_query_secure)
+    }
+
+    fn fes_probe_flash_size(&self) -> Result<u32, String> {
+        self.with_fes_context(FesOps::fes_probe_flash_size)
+    }
+
+    fn fes_flash_set_onoff(&self, storage_type: u32, on: bool) -> Result<(), String> {
+        self.with_fes_context(|ctx| FesOps::fes_flash_set_onoff(ctx, storage_type, on))
+    }
+
+    fn fes_down(
+        &self,
+        buf: &[u8],
+        addr: u32,
+        data_type: libefex::FesDataType,
+    ) -> Result<(), String> {
+        self.with_fes_context(|ctx| FesOps::fes_down(ctx, buf, addr, data_type))
+    }
+
+    fn fes_down_with_progress<F>(
+        &self,
+        buf: &[u8],
+        addr: u32,
+        data_type: libefex::FesDataType,
+        progress: F,
+    ) -> Result<u64, String>
+    where
+        F: FnMut(u64, u64),
+    {
+        self.with_fes_context(|ctx| {
+            FesOps::fes_down_with_progress(ctx, buf, addr, data_type, progress)
+        })
+    }
+
+    fn fes_verify_value(&self, addr: u32, size: u64) -> Result<VerifyResponse, String> {
+        self.with_fes_context(|ctx| FesOps::fes_verify_value(ctx, addr, size))
+    }
+
+    fn fes_verify_status(&self, tag: u32) -> Result<VerifyResponse, String> {
+        self.with_fes_context(|ctx| FesOps::fes_verify_status(ctx, tag))
+    }
+
+    fn fes_tool_mode(
+        &self,
+        tool_mode: libefex::FesToolMode,
+        next_mode: libefex::FesToolMode,
+    ) -> Result<(), String> {
+        self.with_fes_context(|ctx| FesOps::fes_tool_mode(ctx, tool_mode, next_mode))
+    }
+}
+
 #[derive(Default)]
 #[doc(hidden)]
 pub struct LibefexDeviceBackend;
 
 impl DeviceBackend for LibefexDeviceBackend {
-    type Context = libefex::Context;
+    type Context = EfexDevice;
 
     fn scan_devices(&self) -> Result<Vec<DeviceLocation>, String> {
         libefex::Context::scan_usb_devices()
@@ -65,13 +240,23 @@ impl DeviceBackend for LibefexDeviceBackend {
         context
             .scan_usb_device_at(location.bus, location.port)
             .map_err(|error| error.to_string())?;
+        let device_path = context.device_path().map(str::to_owned);
         context.usb_init().map_err(|error| error.to_string())?;
         context.efex_init().map_err(|error| error.to_string())?;
-        Ok(context)
+        let mode = context.get_device_mode();
+        // Release the FEL handle immediately so each bounded FEL USB call opens
+        // its own short-lived handle on a dedicated I/O thread, matching OpenixSuit.
+        let fes_context = (mode != libefex::DeviceMode::Fel).then_some(context);
+        Ok(EfexDevice {
+            location,
+            device_path,
+            mode,
+            fes_context,
+        })
     }
 
     fn device_mode(&self, context: &Self::Context) -> libefex::DeviceMode {
-        context.get_device_mode()
+        context.mode
     }
 }
 

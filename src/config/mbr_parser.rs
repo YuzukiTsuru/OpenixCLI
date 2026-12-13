@@ -189,8 +189,8 @@ impl SunxiMbr {
         }
 
         let mut partitions = Vec::with_capacity(raw.part_count as usize);
-        for i in 0..raw.part_count as usize {
-            let partition = SunxiPartition::from_raw(&raw.partitions[i]);
+        for raw_partition in raw.partitions.iter().take(raw.part_count as usize) {
+            let partition = SunxiPartition::from_raw(raw_partition);
             partitions.push(partition);
         }
 
