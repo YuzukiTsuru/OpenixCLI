@@ -1,3 +1,5 @@
+//! Legacy raw layout, only used for UFS programmer images.
+
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 
@@ -188,20 +190,11 @@ fn write_payload(file: &mut File, offset: u64, data: &[u8]) -> Result<u64, Strin
     }
 }
 
-fn component_subtypes(flash_type: &str, secure: bool) -> (&'static str, &'static str) {
+fn component_subtypes(secure: bool) -> (&'static str, &'static str) {
     if secure {
-        let toc0 = match flash_type {
-            "ufs" => "TOC0_UFS00000000",
-            _ => "TOC0_SDCARD00000",
-        };
-        (toc0, "TOC1_00000000000")
+        ("TOC0_UFS00000000", "TOC1_00000000000")
     } else {
-        let boot0 = match flash_type {
-            "ufs" => "1234567890BUFS_0",
-            "nand" => "BOOT0_0000000000",
-            _ => "1234567890BOOT_0",
-        };
-        (boot0, "BOOTPKG-00000000")
+        ("1234567890BUFS_0", "BOOTPKG-00000000")
     }
 }
 
@@ -299,7 +292,7 @@ pub(crate) fn merge(packer: &mut OpenixPacker, config: BlockConfig) -> Result<u6
     file.set_len(layout.aligned_size)
         .map_err(|error| format!("Failed to size output file: {error}"))?;
 
-    let (first_subtype, second_subtype) = component_subtypes(config.flash_type, config.is_secure);
+    let (first_subtype, second_subtype) = component_subtypes(config.is_secure);
     let (first_name, second_name) = if config.is_secure {
         ("TOC0", "TOC1")
     } else {
@@ -405,13 +398,13 @@ mod tests {
     }
 
     #[test]
-    fn component_subtypes_follow_secure_and_storage_modes() {
+    fn component_subtypes_follow_the_secure_mode() {
         assert_eq!(
-            component_subtypes("emmc", false),
-            ("1234567890BOOT_0", "BOOTPKG-00000000")
+            component_subtypes(false),
+            ("1234567890BUFS_0", "BOOTPKG-00000000")
         );
         assert_eq!(
-            component_subtypes("ufs", true),
+            component_subtypes(true),
             ("TOC0_UFS00000000", "TOC1_00000000000")
         );
     }
