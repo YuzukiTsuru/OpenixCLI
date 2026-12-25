@@ -152,11 +152,11 @@ pub enum Commands {
         #[arg(long)]
         uboot_start: Option<u64>,
 
-        /// SPI NOR capacity in MiB
-        #[arg(long, default_value_t = 16)]
-        nor_size: u64,
+        /// SPI NOR capacity in MiB (auto-detected when omitted, falls back to 16)
+        #[arg(long)]
+        nor_size: Option<u64>,
 
-        /// GPT target storage size, for example auto, 8GB, or 512MB
+        /// Image size, for example auto, 8GB, or 512MB (must not exceed the real capacity)
         #[arg(long, default_value = "auto")]
         storage_size: String,
 
@@ -252,7 +252,7 @@ mod tests {
                 target: ConvertTarget::Emmc,
                 logic_offset: None,
                 uboot_start: None,
-                nor_size: 16,
+                nor_size: None,
                 storage_size,
                 secure: SecureMode::Auto,
             }) if firmware == "firmware.img" && storage_size == "auto"
@@ -286,7 +286,7 @@ mod tests {
                 target: ConvertTarget::Spinor,
                 logic_offset: Some(2048),
                 uboot_start: Some(64),
-                nor_size: 32,
+                nor_size: Some(32),
                 storage_size,
                 secure: SecureMode::Enabled,
             }) if firmware == "firmware.img" && output == "raw.img" && storage_size == "8GB"

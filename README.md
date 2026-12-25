@@ -160,21 +160,27 @@ default logical offset is 40960 sectors for `sdmmc` and `ufs`, and 2106 sectors 
 
 ### Convert Firmware
 
-Convert an IMAGEWTY firmware package to a raw programmer image. The command reads the embedded
-partition configuration, expands Android sparse partitions, detects secure firmware, and uses the
-DTB flash map when available.
+Convert an IMAGEWTY firmware package to a raw image. OpenixCLI runs its normal flashing flow against
+a virtual device that places data like the vendor U-Boot does, so the image can be written with
+`dd`, a card reader or a flash programmer instead of over USB.
+
+Create an SD card image and write it (replace `/dev/sdX` with the card; everything on it is lost):
+
+```bash
+openixcli convert firmware.img --target sdcard --output card.img
+sudo dd if=card.img of=/dev/sdX bs=4M conv=fsync status=progress
+```
+
+The default target is eMMC and the default output is `firmware_programmer.bin`:
 
 ```bash
 openixcli convert firmware.img
+openixcli convert firmware.img --target sdcard --storage-size 8GB
+openixcli convert spinor_firmware.img --target spinor
 ```
 
-The default target is eMMC and the default output is `firmware_programmer.bin`. Select another
-storage layout or output path with `--target` and `--output`:
-
-```bash
-openixcli convert firmware.img --target ufs --output firmware-ufs.img
-openixcli convert firmware.img --target spinor --nor-size 32
-```
+The firmware must match the target: SPI NOR firmware can only be converted with `--target spinor`,
+and all other firmware only with the remaining targets.
 
 #### Convert Options
 
@@ -184,9 +190,21 @@ openixcli convert firmware.img --target spinor --nor-size 32
 | `--target`, `-t` | `spinor`, `sdcard`, `emmc`, `sdnand`, or `ufs` (default: `emmc`) |
 | `--logic-offset` | Override the DTB/default logical offset, in 512-byte sectors |
 | `--uboot-start` | Override the SPI NOR U-Boot offset, in 512-byte sectors |
-| `--nor-size` | SPI NOR capacity in MiB (default: 16) |
-| `--storage-size` | GPT target size such as `8GB` or `512MB` (default: `auto`) |
+| `--nor-size` | SPI NOR capacity in MiB (default: from the DTB flash map, otherwise 16) |
+| `--storage-size` | Image size such as `8GB` or `512MB`, at most the real capacity (default: `auto`, the smallest size that fits) |
 | `--secure` | `auto`, `enabled`, or `disabled` (default: `auto`) |
+
+#### Convert Limitations
+
+- With `--storage-size auto` the last partition is small, and not every U-Boot expands it on first
+  boot. To use the whole card, pass a `--storage-size` that does not exceed its real capacity, or
+  resize the partition after writing the image.
+- Data that only exists on a board is not included: DRAM training results, eMMC timing parameters,
+  secure storage, and the SPI NOR parameters that U-Boot stores while flashing. Boards that depend
+  on them may not boot from a converted image.
+- Boot component locations and default offsets follow the vendor U-Boot. Firmware with customized
+  locations may need `--logic-offset` or `--uboot-start`, or may not be supported.
+- UFS images still use a legacy layout that differs from the one U-Boot writes.
 
 ## Flash Modes
 

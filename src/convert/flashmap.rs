@@ -3,8 +3,12 @@
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct FlashOffsets {
     pub(crate) sdmmc_logic_offset: Option<u64>,
+    pub(crate) sdmmc_secure_logic_offset: Option<u64>,
     pub(crate) nor_logic_offset: Option<u64>,
+    pub(crate) nor_secure_logic_offset: Option<u64>,
     pub(crate) nor_uboot_start: Option<u64>,
+    /// SPI NOR capacity in KiB.
+    pub(crate) nor_flash_size: Option<u64>,
 }
 
 fn property_u32(node: &fdt::node::FdtNode<'_, '_>, name: &str) -> Option<u64> {
@@ -24,10 +28,13 @@ pub(crate) fn parse_flash_offsets(data: &[u8]) -> Result<FlashOffsets, String> {
         match child.name {
             "sdmmc_map" => {
                 offsets.sdmmc_logic_offset = property_u32(&child, "logic_offset");
+                offsets.sdmmc_secure_logic_offset = property_u32(&child, "secure_logic_offset");
             }
             "nor_map" => {
                 offsets.nor_logic_offset = property_u32(&child, "logic_offset");
+                offsets.nor_secure_logic_offset = property_u32(&child, "secure_logic_offset");
                 offsets.nor_uboot_start = property_u32(&child, "uboot_start");
+                offsets.nor_flash_size = property_u32(&child, "flash_size");
             }
             _ => {}
         }

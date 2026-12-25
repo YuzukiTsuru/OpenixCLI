@@ -258,6 +258,38 @@ pub(crate) fn mbr_bytes(partitions: &[(&str, u64, u64, bool)]) -> Vec<u8> {
     };
     let mut bytes = vec![0u8; MBR_SIZE];
     write_struct(&mut bytes, &raw);
+    let crc = crc32fast::hash(&bytes[4..]);
+    bytes[..4].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+/// MBR item as packed for block storage: four copies instead of the single SPI NOR one.
+pub(crate) fn block_mbr_bytes(partitions: &[(&str, u64, u64, bool)]) -> Vec<u8> {
+    mbr_bytes(partitions).repeat(4)
+}
+
+fn stamp_checksum(bytes: &mut [u8], offset: usize) {
+    bytes[offset..offset + 4].copy_from_slice(&0x5f0a_6c39u32.to_le_bytes());
+    let checksum = crate::firmware::sparse::add_sum(bytes, 0);
+    bytes[offset..offset + 4].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// Valid eGON Boot0 image of `length` bytes.
+pub(crate) fn boot0_bytes(length: usize) -> Vec<u8> {
+    let mut bytes = vec![0xb0; length];
+    bytes[4..12].copy_from_slice(b"eGON.BT0");
+    bytes[16..20].copy_from_slice(&(length as u32).to_le_bytes());
+    stamp_checksum(&mut bytes, 12);
+    bytes
+}
+
+/// Valid boot package (TOC1) of `length` bytes.
+pub(crate) fn toc1_bytes(length: usize) -> Vec<u8> {
+    let mut bytes = vec![0xb1; length];
+    bytes[..16].copy_from_slice(b"sunxi-package\0\0\0");
+    bytes[16..20].copy_from_slice(&0x8911_9800u32.to_le_bytes());
+    bytes[36..40].copy_from_slice(&(length as u32).to_le_bytes());
+    stamp_checksum(&mut bytes, 20);
     bytes
 }
 
