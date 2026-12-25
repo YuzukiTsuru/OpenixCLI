@@ -99,6 +99,10 @@ async fn main() -> anyhow::Result<()> {
 
             commands::flash::execute(args).await?;
         }
+        Some(Commands::Fel { bus, port, command }) => {
+            setup_logging(cli.verbose);
+            commands::fel::execute(bus, port, command).await?;
+        }
         Some(Commands::Inspect { firmware }) => {
             setup_logging(cli.verbose);
             commands::inspect::execute(firmware.into()).await?;

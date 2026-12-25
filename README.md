@@ -16,6 +16,7 @@ OpenixCLI is a powerful and user-friendly CLI tool designed for flashing firmwar
 - **Device Scanning**: Automatically detect connected Allwinner devices
 - **Firmware Flashing**: Flash firmware images with multiple modes
 - **FEL/FES Support**: Handles both FEL (USB Boot) and FES (U-Boot) device modes
+- **FEL Tools**: Access memory and registers and run code on devices in FEL mode
 - **Verification**: Optional write verification for data integrity
 - **Progress Tracking**: Visual progress indicators during flash operations
 - **Partition Selection**: Flash specific partitions or entire firmware
@@ -187,6 +188,34 @@ openixcli convert firmware.img --target spinor --nor-size 32
 | `--nor-size` | SPI NOR capacity in MiB (default: 16) |
 | `--storage-size` | GPT target size such as `8GB` or `512MB` (default: `auto`) |
 | `--secure` | `auto`, `enabled`, or `disabled` (default: `auto`) |
+
+### FEL Tools
+
+Access a device in FEL (USB Boot) mode directly. Numbers are decimal or `0x`-prefixed. Use `--bus`
+and `--port` when several devices are connected.
+
+```bash
+openixcli fel version
+openixcli fel write 0x40000000 u-boot.bin
+openixcli fel exec 0x40000000
+```
+
+| Command | Description |
+|---------|-------------|
+| `version` | Show the chip ID and Boot ROM information |
+| `hexdump <address> <length>` | Show memory as a hex dump |
+| `dump <address> <length>` | Write raw memory to the standard output |
+| `read <address> <length> <file>` | Read memory into a file |
+| `write <address> <file>` | Write a file to memory |
+| `exec <address>` | Call the code at an address |
+| `read32 <address>` | Read a 32-bit register |
+| `write32 <address> <value>` | Write a 32-bit register |
+
+Use `read32` rather than `hexdump` for registers: the Boot ROM copies bytes, which many registers do
+not accept. `read32` and `write32` run a small piece of code on the device, so they need the right
+instruction set: `--arch arm32` (default, also for 64-bit ARM chips) or `--arch riscv` for RISC-V
+chips such as D1. The wrong one hangs the device until it is reset. DRAM is not initialized, so
+without other tools only the on-chip SRAM can be used.
 
 ## Flash Modes
 

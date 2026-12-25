@@ -2,6 +2,8 @@
 //!
 //! Defines the CLI structure using clap for argument parsing
 
+use std::path::PathBuf;
+
 use clap::{Parser, Subcommand, ValueEnum};
 
 pub use crate::convert::{ConvertTarget, SecureMode};
@@ -112,6 +114,20 @@ pub enum Commands {
         post_action: PostAction,
     },
 
+    /// Access memory and registers of a device in FEL (USB Boot) mode
+    Fel {
+        /// USB bus number
+        #[arg(short, long, global = true)]
+        bus: Option<u8>,
+
+        /// USB port number
+        #[arg(short = 'P', long, global = true)]
+        port: Option<u8>,
+
+        #[command(subcommand)]
+        command: FelCommand,
+    },
+
     /// Inspect firmware contents (image header, embedded files, MBR partitions)
     Inspect {
         /// Path to firmware file
@@ -198,6 +214,89 @@ pub enum Commands {
 
     /// Launch interactive TUI mode
     Tui,
+}
+
+/// Instruction set of the code used for register access.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub enum FelArch {
+    /// ARM chips, including 64-bit ones: their Boot ROM runs in 32-bit mode
+    #[default]
+    Arm32,
+    /// RISC-V chips such as D1
+    Riscv,
+}
+
+/// Operations on a device in FEL mode. Numbers are decimal or 0x-prefixed.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum FelCommand {
+    /// Show the chip ID and Boot ROM information
+    Version,
+
+    /// Show memory as a hex dump
+    Hexdump {
+        #[arg(value_parser = parse_u32)]
+        address: u32,
+        #[arg(value_parser = parse_u32)]
+        length: u32,
+    },
+
+    /// Write raw memory to the standard output
+    Dump {
+        #[arg(value_parser = parse_u32)]
+        address: u32,
+        #[arg(value_parser = parse_u32)]
+        length: u32,
+    },
+
+    /// Read memory into a file
+    Read {
+        #[arg(value_parser = parse_u32)]
+        address: u32,
+        #[arg(value_parser = parse_u32)]
+        length: u32,
+        file: PathBuf,
+    },
+
+    /// Write a file to memory
+    Write {
+        #[arg(value_parser = parse_u32)]
+        address: u32,
+        file: PathBuf,
+    },
+
+    /// Call the code at an address
+    Exec {
+        #[arg(value_parser = parse_u32)]
+        address: u32,
+    },
+
+    /// Read a 32-bit register
+    Read32 {
+        #[arg(value_parser = parse_u32)]
+        address: u32,
+        /// Instruction set the Boot ROM runs; the wrong one hangs the device
+        #[arg(short, long, value_enum, default_value_t)]
+        arch: FelArch,
+    },
+
+    /// Write a 32-bit register
+    Write32 {
+        #[arg(value_parser = parse_u32)]
+        address: u32,
+        #[arg(value_parser = parse_u32)]
+        value: u32,
+        /// Instruction set the Boot ROM runs; the wrong one hangs the device
+        #[arg(short, long, value_enum, default_value_t)]
+        arch: FelArch,
+    },
+}
+
+fn parse_u32(text: &str) -> Result<u32, String> {
+    match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        Some(digits) => u32::from_str_radix(digits, 16),
+        None => text.parse(),
+    }
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -396,5 +495,41 @@ mod tests {
                 .is_err()
         );
         assert!(Cli::try_parse_from(["openixcli", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn parses_fel_commands_with_hex_and_decimal_numbers() {
+        let cli = Cli::try_parse_from([
+            "openixcli",
+            "fel",
+            "read",
+            "0x40000000",
+            "4096",
+            "out.bin",
+            "--bus",
+            "1",
+            "-P",
+            "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Fel {
+                bus: Some(1),
+                port: Some(2),
+                command: FelCommand::Read { address: 0x4000_0000, length: 4096, file },
+            }) if file.as_os_str() == "out.bin"
+        ));
+
+        let parse = |arguments: &[&str]| {
+            Cli::try_parse_from(["openixcli", "fel"].iter().chain(arguments)).is_ok()
+        };
+        assert!(parse(&["version"]));
+        assert!(parse(&["write32", "0X10", "0xffffffff"]));
+        assert!(parse(&["read32", "0x10", "--arch", "riscv"]));
+        assert!(!parse(&["read32", "0x10", "--arch", "aarch64"]));
+        assert!(!parse(&["read32", "0x100000000"]));
+        assert!(!parse(&["read32", "zz"]));
+        assert!(!parse(&[]));
     }
 }
